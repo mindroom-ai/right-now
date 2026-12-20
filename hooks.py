@@ -191,7 +191,8 @@ async def _authored(ctx: AuthoredTurnContext) -> AuthoredReply | None:
     if view is None:
         return None
     question = _question(turn, scope)
-    intent = interpret(question, view)
+    # Only interpret stated deadlines at the source time; admission and writes still use live time.
+    intent = interpret(question, replace(view, server_now=source.origin_ms))
     classification = guidance.classification_prompt(question) if intent is None and view.status is not None else None
     if (intent is None and classification is None) or await scope.prove(ctx, turn, view) is None:
         return None

@@ -11,6 +11,7 @@ import time
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
+from datetime import datetime
 from functools import partial
 from itertools import count
 from pathlib import Path
@@ -1295,6 +1296,74 @@ async def test_explicit_controls_and_first_reply_receipt(tmp_path: Path, monkeyp
         await pair.ask("Undo my status change", event="$undo")
         assert (await pair.state())["status"]["text"] == _SENTINEL
         assert all(_SENTINEL not in str(pair.matrix.events[event]) for event in pair.matrix.sent)
+
+
+@pytest.mark.parametrize(
+    ("question", "sent_at", "remaining_ms", "reply"),
+    [
+        pytest.param(
+            'Set my status to "Keep it short" until 10 pm',
+            "2030-11-02T21:59:15-07:00",
+            None,
+            "I couldn\u2019t complete that request.",
+            id="past-local-clock",
+        ),
+        pytest.param(
+            'Set my status to "Keep it short" tonight',
+            "2030-11-02T23:59:15-07:00",
+            None,
+            "I couldn\u2019t complete that request.",
+            id="past-local-midnight",
+        ),
+        pytest.param("I only have 1 minute left", "2030-11-02T21:59:15-07:00", None, _SAFE, id="expired-pressure"),
+        pytest.param(
+            'Set my status to "Keep it short" for 2 minutes',
+            "2030-11-02T21:59:15-07:00",
+            45_000,
+            "Done.",
+            id="remaining-duration",
+        ),
+        pytest.param(
+            'Set my status to "Keep it short"',
+            "2030-11-02T21:59:15-07:00",
+            7_200_000,
+            "Done.",
+            id="default-from-commit",
+        ),
+    ],
+)
+async def test_queued_authored_status_uses_the_original_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    question: str,
+    sent_at: str,
+    remaining_ms: int | None,
+    reply: str,
+) -> None:
+    """Queue delays consume stated time without backdating status creation or shortening the default."""
+    origin = int(datetime.fromisoformat(sent_at).timestamp() * 1000)
+    now = origin - 1000
+    monkeypatch.setattr(time, "time", lambda: now / 1000)
+    monkeypatch.setattr(time, "time_ns", lambda: now * 1_000_000)
+    _safe_model(monkeypatch)
+    async with _pair(tmp_path, "http://127.0.0.1:1/v1", homeserver=_Matrix()) as pair:
+        await pair.change(
+            "configure",
+            audience=[item["id"] for item in (await pair.state())["available"]],
+            automatic=True,
+            timeZone="America/Los_Angeles",
+        )
+        now = origin
+        pair.matrix.add("$owner", _OWNER, {"msgtype": "m.text", "body": question})
+        now += 75_000
+        await pair.ask(question)
+        status = (await pair.state())["status"]
+        if remaining_ms is None:
+            assert status is None
+        else:
+            assert status["createdAt"] == now
+            assert status["expiresAt"] == now + remaining_ms
+        assert reply in pair.matrix.events[pair.matrix.sent[-1]]["content"]["body"]
 
 
 @pytest.mark.parametrize(
