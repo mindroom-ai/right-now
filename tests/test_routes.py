@@ -104,30 +104,38 @@ def local_runtime(tmp_path: Path) -> Path:
 
 def test_vendor_install_loads_root_manifest_from_config(local_runtime: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The CLI installs the public layout without enabling it; the host loads it once configured."""
+    reviewed_ref = "a" * 40
+    archive_root = f"right-now-{reviewed_ref}"
     buffer = io.BytesIO()
-    checkout = Path(__file__).resolve().parents[1]
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        archive.add(checkout, arcname="right-now-plugin-source", recursive=False)
-        for path in checkout.iterdir():
+        archive.add(_ROOT, arcname=archive_root, recursive=False)
+        for path in _ROOT.iterdir():
             if path.suffix == ".py" or path.name == "mindroom.plugin.json":
-                archive.add(path, arcname=f"right-now-plugin-source/{path.name}")
-    monkeypatch.setattr(plugin_install, "_resolve_commit", lambda _repository, _ref: "a" * 40)
+                archive.add(path, arcname=f"{archive_root}/{path.name}")
+    monkeypatch.setattr(plugin_install, "_resolve_commit", lambda _repository, _ref: reviewed_ref)
     monkeypatch.setattr(plugin_install, "_download_archive", lambda _repository, _commit: buffer.getvalue())
 
     config_path = local_runtime / "config.yaml"
     config = {**_CONFIG, "models": {"default": {"provider": "openai", "id": "unused"}}}
     config_path.write_text(json.dumps(config))
-    result = CliRunner().invoke(app, ["plugins", "install", "mindroom-ai/right-now-plugin", "--path", str(config_path)])
+    spec = f"mindroom-ai/right-now@{reviewed_ref}"
+    result = CliRunner().invoke(app, ["plugins", "install", spec, "--path", str(config_path)])
     assert result.exit_code == 0, result.output
-    plugin_path = "plugins/right-now-plugin"
-    assert f"- path: {plugin_path}" in result.output
+    plugin_path = "plugins/right-now"
+    assert f"- path: {plugin_path}\n" in result.output
+    vendored = local_runtime / plugin_path
+    assert (vendored / "mindroom.plugin.json").is_file()
+    lock = json.loads((vendored / ".mindroom-plugin.lock.json").read_text())
+    assert lock["repository"] == "mindroom-ai/right-now"
+    assert lock["requested_ref"] == reviewed_ref
+    assert lock["commit"] == reviewed_ref
     assert json.loads(config_path.read_text()) == config
 
     config_path.write_text(json.dumps({**config, "plugins": [{"path": plugin_path, "settings": _SETTINGS}]}))
     paths = resolve_runtime_paths(config_path=config_path, process_env={})
     with staged_plugins(load_config(paths), paths) as generation:
         assert not generation.skipped
-        loaded = generation.plugins[(local_runtime / plugin_path).resolve()]
+        loaded = generation.plugins[vendored.resolve()]
         assert loaded.name == "right-now"
         assert loaded.routes_app is not None
         assert loaded.lifespan is not None

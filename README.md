@@ -10,15 +10,17 @@ These host interfaces are not assumed to be available in published releases yet.
 After reviewing the plugin source, replace `YOUR_REVIEWED_REF` with an exact commit and use your MindRoom config path:
 
 ```sh
-mindroom plugins install 'mindroom-ai/right-now-plugin@YOUR_REVIEWED_REF' --path /path/to/config.yaml
+mindroom plugins install 'mindroom-ai/right-now@YOUR_REVIEWED_REF' --path /path/to/config.yaml
 ```
 
-The command checks compatibility and installs the files next to your config under `plugins/right-now-plugin`, but does not enable the plugin.
+The command checks compatibility and vendors the files as `plugins/right-now` under your config directory without enabling the plugin.
+Runtime data lives in a different `plugins/right-now` directory under MindRoom's runtime storage root.
+Keep the config directory and the runtime storage root separate so these paths do not overlap.
 Add an entry like this to your existing `plugins` list in `config.yaml`; the path is relative to the config directory:
 
 ```yaml
 plugins:
-  - path: plugins/right-now-plugin
+  - path: plugins/right-now
     settings:
       eligible:
         - agent: helper
@@ -50,8 +52,10 @@ Disabling a running plugin clears notes, consent, pending receipts, and undo dat
 If cleanup is interrupted, it must finish before the plugin can serve state again.
 Undo is limited to an eligible latest explicit conversation change within its two-minute window.
 A later state read can recover a receipt only while its status or undo window is still current and the delivered reply can be verified; private renditions are held in memory and are not recovered after restart.
-For permanent removal, stop MindRoom before deleting the vendored files and the plugin's `plugins/right-now` directory under MindRoom's storage root, then remove the config entry.
-This does not remove copies from Matrix, backups, or model services.
+To uninstall, stop MindRoom, remove the config entry, and delete the vendored `plugins/right-now` directory under the config directory.
+Keep the runtime data and its replay fences if any installation still uses or may reuse that storage root.
+Clearing a status or uninstalling does not erase prior Matrix messages, backups, or records held by model providers.
+MindRoom manages direct client session lifetimes and revocation separately from plugin status and consent.
 
 ## License
 
