@@ -241,6 +241,49 @@ def test_extend_preserves_age_and_never_restores_elapsed_prior(tmp_path: Path) -
     assert not snapshot.receipt.can_undo
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_owner_extend_keeps_only_a_bound_receipt_and_fences_undo(tmp_path: Path, confirmed: bool) -> None:
+    """An account extension changes expiry without replacing the note or reviving an unbound receipt."""
+    clock = Clock()
+    a, b = stores(tmp_path, clock)
+    authored = replace(source(clock), span_id="owned-span")
+    ticket, before = _admit(a, authored)
+    written = a.mutate(change("set", before.revision, text="new"), _ALLOWED, ticket=ticket)
+    proof = replace(delivery(authored), event_revision_id="$terminal")
+    if confirmed:
+        assert a.anchor(ticket, written.revision, proof, _ALLOWED)
+    else:
+        assert written.pending_source == authored
+    saved = a.snapshot(_ALLOWED)
+    clock.now += 1
+    interrupted = source(clock, 2)
+    clock.now += 1
+
+    with a.watch(saved.revision) as watch:
+        updated = b.mutate(change("extend", saved.revision, byMs=3_600_000), _ALLOWED)
+        assert not watch.valid
+    assert saved.status is not None
+    assert updated.status == saved.status.model_copy(update={"expires_at": saved.status.expires_at + 3_600_000})
+    assert updated.revision == saved.revision + 1
+    assert not updated.can_undo
+    assert updated.pending_source is None
+    assert a.admit(interrupted, _ALLOWED) is None
+    assert not a.anchor(ticket, saved.revision, proof, _ALLOWED, recovering=True)
+    assert not a.anchor(ticket, updated.revision, proof, _ALLOWED, recovering=True)
+    with pytest.raises(ConflictError):
+        a.mutate(change("undo", updated.revision), _ALLOWED)
+    if confirmed:
+        assert saved.receipt is not None
+        assert updated.receipt == saved.receipt.model_copy(update={"can_undo": False})
+        assert updated.receipt_source == authored
+        assert updated.receipt_revision_id == "$terminal"
+        assert updated.status is not None
+        assert updated.receipt_until == updated.status.expires_at
+    else:
+        assert updated.receipt is None
+    assert a.snapshot(_ALLOWED).receipt == updated.receipt
+
+
 @pytest.mark.parametrize("action", ["set", "clear"])
 @pytest.mark.parametrize("finish", ["undo", "expire", "revoke"])
 def test_time_zone_only_preserves_delivered_receipt(tmp_path: Path, action: str, finish: str) -> None:
@@ -393,7 +436,10 @@ def test_ack_only_clear_recovery_uses_original_undo_deadline(tmp_path: Path, und
 def fake_lifecycle(path: Path) -> PluginLifecycle:
     """The state-only lifespan fixture; host publication is covered by the routes tests."""
     context = SimpleNamespace(state_root=path, config=object())
-    return cast("PluginLifecycle", SimpleNamespace(context=lambda: context, process_state={}, stop_reason=None))
+    return cast(
+        "PluginLifecycle",
+        SimpleNamespace(context=lambda: context, is_current=lambda: True, process_state={}, stop_reason=None),
+    )
 
 
 @pytest.mark.asyncio

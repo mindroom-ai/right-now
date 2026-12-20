@@ -206,6 +206,8 @@ async def _authored(ctx: AuthoredTurnContext) -> AuthoredReply | None:
 
 
 def _fixed_reply(pending: Pending) -> str:
+    if pending.control == "discussion":
+        return _CLARIFY_REPLY
     if pending.control == "refused":
         return _REFUSED_REPLY
     return _INSPECT_REPLY if pending.control == "inspect" else CONTROL_REPLY
@@ -220,25 +222,18 @@ async def _discussion(
     classification: str,
     deadline: float,
 ) -> AuthoredReply | None:
-    # Once claimed, an unavailable helper must never fall through to normal tool planning.
-    claimed = False
-    try:
-        until = min(deadline, asyncio.get_running_loop().time() + _DISCUSSION_SECONDS)
-        with scope.store.watch(pending.revision) as watch:
-            async with asyncio.timeout_at(until):
-                instructions = guidance.CLASSIFICATION_INSTRUCTIONS
-                label = await _isolated(ctx, turn, scope, pending, watch, classification, instructions)
-                if label == guidance.OWNER_INFORMATION and not guidance.needs_context(question):
-                    scope.cache.stage(replace(pending, information_approved=True), now_ms())
-                    return None
-                claimed = label == guidance.OWNER_DELIBERATION
-                if claimed and not guidance.needs_context(question):
-                    text = await _isolated(ctx, turn, scope, pending, watch, question, guidance.DISCUSSION_INSTRUCTIONS)
-                    if answer := guidance.discussion_answer(text):
-                        return AuthoredReply(answer)
-    except Exception:  # noqa: S110 - never log provider contents or expose any private status
-        pass
-    return AuthoredReply(_CLARIFY_REPLY) if claimed else None
+    until = min(deadline, asyncio.get_running_loop().time() + _DISCUSSION_SECONDS)
+    instructions = guidance.CLASSIFICATION_INSTRUCTIONS
+    with scope.store.watch(pending.revision) as watch:
+        async with asyncio.timeout_at(until):
+            label = await _isolated(ctx, turn, scope, pending, watch, classification, instructions)
+    if not guidance.needs_context(question):
+        if label == guidance.OWNER_INFORMATION:
+            scope.cache.stage(replace(pending, information_approved=True), now_ms())
+        elif label == guidance.OWNER_DELIBERATION:
+            scope.cache.stage(replace(pending, control="discussion"), now_ms())
+    # Claim the turn before tool planning, but never put a note-selected answer on Matrix.
+    return AuthoredReply(_CLARIFY_REPLY) if label == guidance.OWNER_DELIBERATION else None
 
 
 async def _apply(
@@ -424,6 +419,11 @@ async def _private_answer(
     watch: WireWatch,
 ) -> str | None:
     if (control := pending.control) is not None:
+        if control == "discussion" and view.status is not None:
+            prompt = guidance.discussion_prompt(view.status, view.server_now, _question(turn, scope))
+            async with asyncio.timeout(_DISCUSSION_SECONDS):
+                text = await _isolated(ctx, turn, scope, pending, watch, prompt, guidance.DISCUSSION_INSTRUCTIONS)
+            return guidance.discussion_answer(text)
         return _inspect(view) if control == "inspect" else _PRIVATE_CONTROL_REPLIES.get(control)
     if view.status is None or ctx.run is None or ctx.run.tool_count != 0 or not guidance.private_prose(answer):
         return None

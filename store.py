@@ -145,13 +145,18 @@ class _Record(BaseModel):
     undo: _Undo | None = None
     anchor: _Anchor | None = None
 
-    def fence(self, now: int, *, timezone_only: bool = False) -> None:
+    def fence(self, now: int, *, timezone_only: bool = False, keep_receipt: bool = False) -> None:
         self.revision += 1
         self.boundary = max(self.boundary, now)
         self.auto_base = None
         if not timezone_only:
             self.undo = None
-        if not timezone_only or self.anchor is None or self.anchor.event_id is None:
+        anchor = self.anchor
+        if (
+            anchor is None
+            or anchor.event_id is None
+            or not (timezone_only or (keep_receipt and anchor.event_revision_id is not None))
+        ):
             self.anchor = None
 
     def expire(self, now: int) -> None:
@@ -502,6 +507,7 @@ class Store:
                     current.time_zone != preferences.time_zone
                     and (current.automatic, current.audience) == (preferences.automatic, preferences.audience)
                 ),
+                keep_receipt=ticket is None and isinstance(change, Extend),
             )
             if automatic:
                 record.auto_base = old_revision

@@ -46,7 +46,7 @@ class Rendition(Projection):
         )
 
 
-type Control = Literal["done", "inspect", "undone", "refused"]
+type Control = Literal["done", "inspect", "undone", "refused", "discussion"]
 
 
 @dataclass(frozen=True, slots=True)

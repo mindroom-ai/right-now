@@ -39,7 +39,7 @@ from mindroom.matrix_content_keys import STREAM_STATUS_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
-from mindroom.plugin_api import AuthoredTurn, AuthoredTurnContext
+from mindroom.plugin_api import EVENT_CONFIG_RELOADED, AuthoredTurn, AuthoredTurnContext
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.plugin_testing import load_plugin
 from mindroom.providers.isolated import IsolatedHttpClient
@@ -70,7 +70,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.event_journal.backend import Operation
     from mindroom.matrix.history_visibility import RoomHistory
-    from mindroom.plugin_api import AfterResponseContext, IsolatedModelRoute, RoomStateEvent
+    from mindroom.plugin_api import AfterResponseContext, AuthoredReply, IsolatedModelRoute, RoomStateEvent
     from right_now.store import Snapshot, Store, _Record
     from tests.runtime_fakes import ReadyRuntime
 
@@ -82,6 +82,9 @@ _OWNER, _OTHER = "@user:localhost", "@other:localhost"
 _AGENT, _PEER = "@mindroom_general:localhost", "@mindroom_peer:localhost"
 _ROOM = "!room:localhost"
 _SENTINEL = "invented-private-sentinel-saffron"
+_DISCUSSION_CLARIFICATION = (
+    "Could you share the relevant details or the decision you\u2019re facing? I can suggest next steps."
+)
 _DISCUSSION_ANSWER = "Compare the failing stage with the last good run, then check which input changed."
 _CLASSIFIER_PREFIX = "Classify the current request for private presentation."
 _NATIVE_ARTIFACTS = ("- [ ] Native item\n\nOrdinary explanation.", "Dear Alex, the office will reopen tomorrow.")
@@ -314,6 +317,7 @@ async def _pair(
     split: bool = False,
     homeserver: _Matrix | None = None,
     owners: tuple[str, ...] = (_OWNER,),
+    configure: Callable[[dict[str, Any]], None] | None = None,
 ) -> AsyncGenerator[_Pair]:
     (tmp / ".env").write_text("MATRIX_HOMESERVER=http://localhost:8008\n")
     config = {
@@ -343,9 +347,18 @@ async def _pair(
             for name, user in (("general", _AGENT), ("peer", _PEER))
         ],
     }
-    (tmp / "config.yaml").write_text(json.dumps({**config, "plugins": [{"path": str(_PLUGIN), "settings": settings}]}))
+    data = {**config, "plugins": [{"path": str(_PLUGIN), "settings": settings}]}
+    config_path = tmp / "config.yaml"
+    config_path.write_text(json.dumps(data))
     with load_plugin(_PLUGIN, tmp, config=config, settings=settings) as loaded:
-        runtime = ready_runtime(loaded.config, loaded.runtime_paths)
+        authenticated = loaded.client(_OWNER)
+        app = cast("FastAPI", authenticated.app)
+        core_config = loaded.config
+        if configure is not None:
+            configure(data)
+            config_path.write_text(json.dumps(data))
+            core_config = load_config_into_app(loaded.runtime_paths, app).loaded_config()
+        runtime = ready_runtime(core_config, loaded.runtime_paths)
         bot = make_test_agent_bot(
             AgentMatrixUser(agent_name="general", user_id=_AGENT, password=TEST_PASSWORD, display_name="General"),
             rooms=[_ROOM],
@@ -356,10 +369,8 @@ async def _pair(
         matrix.bind(bot)
         install_direct_response_admission(bot)
         install_runtime_journal_support(bot)
-        bot.orchestrator.hook_registry_state.registry = config_plugins(loaded.config, loaded.runtime_paths).hooks
+        bot.orchestrator.hook_registry_state.registry = config_plugins(core_config, loaded.runtime_paths).hooks
         lifespans = PluginLifespans(loaded.runtime_paths, lambda: bot.orchestrator.config)
-        authenticated = loaded.client(_OWNER)
-        app = cast("FastAPI", authenticated.app)
         bind_room_members(app, {"general": bot})
         await lifespans.apply_published()
         try:
@@ -1255,8 +1266,11 @@ async def test_explicit_controls_and_first_reply_receipt(tmp_path: Path, monkeyp
         assert inspect == {"text": inspect["text"], "showReceipt": False, "effectiveEventId": pair.matrix.sent[-1]}
         assert inspect["text"].startswith(f"{_SENTINEL}\n\nClears at ")
         await pair.ask("Extend my status by 30 minutes", event="$extend")
-        assert (await pair.state())["status"]["expiresAt"] == view["status"]["expiresAt"] + 1_800_000
         extended = await pair.state()
+        assert extended["status"]["expiresAt"] == view["status"]["expiresAt"] + 1_800_000
+        assert extended["receipt"]["eventId"] == pair.matrix.original(pair.matrix.sent[-1])
+        assert extended["receipt"]["eventId"] != view["receipt"]["eventId"]
+        assert extended["receipt"]["canUndo"]
         await pair.ask("Clear my status; why did the build fail?", event="$mixed-clear")
         mixed = await pair.state()
         assert mixed["status"] == extended["status"]
@@ -1505,11 +1519,63 @@ async def test_streamed_answer_binds_terminal_edit_not_a_later_edit(
         assert await pair.presentation(view, **row) == {"text": None, "showReceipt": False}
 
 
+@pytest.mark.parametrize("preference", ["Suggest one next step.", "Compare several options."])
 async def test_discussion_skips_ordinary_model_but_explicit_work_can_proceed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    preference: str,
 ) -> None:
-    """The pre-tool answer is fixed before ordinary tools exist, not a prompting convention in their context."""
+    """Classify before ordinary tools exist, but publish substantive advice only to the owner after delivery."""
+    received: list[dict[str, Any]] = []
+    model = _safe_model(monkeypatch)
+    question = "Can you look into the build?"
+    note = f"Brainstorm only, no building. {preference} {_SENTINEL}"
+    pair: _Pair
+
+    def check_acknowledgment() -> None:
+        terminal = pair.matrix.events[pair.matrix.sent[-1]]["content"]
+        assert terminal[STREAM_STATUS_KEY] == "completed"
+        assert terminal.get("m.new_content", terminal)["body"] == _DISCUSSION_CLARIFICATION
+
+    async with (
+        _wire(received, check_acknowledgment, output=_DISCUSSION_ANSWER, classifier="OWNER_DELIBERATION") as endpoint,
+        _pair(tmp_path, endpoint) as pair,
+    ):
+        store = _loaded("store.py")
+        now = store.now_ms
+        with monkeypatch.context() as clock:
+            clock.setattr(store, "now_ms", lambda: now() - 7 * 60_000)
+            await pair.change("set", text=note)
+        await pair.ask(question)
+        assert model.requests == []
+        classifier, wire = received
+        _assert_question_only(classifier, question)
+        assert not wire.get("tools")
+        assert not wire.get("previous_response_id")
+        assert [message["role"] for message in wire["messages"]] == ["system", "user"]
+        assert json.loads(wire["messages"][1]["content"]) == {"question": question, "note": note, "age_minutes": 7}
+        assert _DISCUSSION_ANSWER not in repr(pair.matrix.events)
+        assert _SENTINEL not in repr(pair.matrix.events)
+        view = await pair.state()
+        [row] = view["presentations"]
+        assert await pair.presentation(view, **row) == {
+            "text": _DISCUSSION_ANSWER,
+            "showReceipt": False,
+            "effectiveEventId": pair.matrix.sent[-1],
+        }
+        await pair.ask("Actually, please run the tests now.", event="$direct")
+        assert len(model.requests) == 1
+        assert _SENTINEL not in repr(model.requests[0])
+        assert len(received) == 2
+
+
+@pytest.mark.parametrize("transition", ["second_device", "invite_unrelated", "invite_recipient"])
+async def test_revocation_after_discussion_callback_prevents_private_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transition: str,
+) -> None:
+    """Revoke with a second direct session or a local invite after the authored decision, before Matrix delivery."""
     received: list[dict[str, Any]] = []
     model = _safe_model(monkeypatch)
     question = "Can you look into the build?"
@@ -1518,21 +1584,42 @@ async def test_discussion_skips_ordinary_model_but_explicit_work_can_proceed(
         _pair(tmp_path, endpoint) as pair,
     ):
         await pair.change("set", text=f"brainstorm only, no building: {_SENTINEL}")
+        hooks = _loaded("hooks.py")
+        authored = hooks._authored
+        device = client_session_store(pair.app).create(_OWNER)
+
+        async def revoke(ctx: AuthoredTurnContext) -> AuthoredReply | None:
+            reply = await authored(ctx)
+            assert reply is not None
+            if transition != "second_device":
+                pair.matrix.observe_member(_PEER if transition == "invite_recipient" else _OTHER, "invite")
+            else:
+                response = await pair.client.post(
+                    f"{_BASE}/change",
+                    headers={"Authorization": f"Bearer {device.token}"},
+                    json={
+                        "action": "configure",
+                        "revision": (await pair.state())["revision"],
+                        "audience": [],
+                        "automatic": False,
+                    },
+                )
+                assert response.status_code == 200
+            return reply
+
+        monkeypatch.setattr(hooks, "_authored", revoke)
         await pair.ask(question)
-        assert model.requests == []
-        classifier, wire = received
+        assert _DISCUSSION_ANSWER not in repr(pair.matrix.events)
+        if transition != "second_device":
+            _assert_core_withheld_fixed_reply(pair)
+        else:
+            assert "Could you share" in str(pair.matrix.events[pair.matrix.sent[-1]])
+        [classifier] = received
         _assert_question_only(classifier, question)
-        assert _SENTINEL not in repr(received)
-        assert not wire.get("tools")
-        assert not wire.get("previous_response_id")
-        assert len(wire["messages"]) == 2
-        assert wire["messages"][-1]["content"] == question
-        assert _DISCUSSION_ANSWER in str(pair.matrix.events[pair.matrix.sent[-1]])
-        assert "presentations" not in await pair.state()
-        await pair.ask("Actually, please run the tests now.", event="$direct")
-        assert len(model.requests) == 1
-        assert _SENTINEL not in repr(model.requests[0])
-        assert len(received) == 2
+        assert not model.requests
+        view = await pair.state()
+        assert bool(view["audience"]) is (transition != "second_device")
+        assert "presentations" not in view
 
 
 @pytest.mark.parametrize("case", ["allow", "ordinary", "context", "revoked", "no_run", "no_count"])
@@ -1734,17 +1821,14 @@ async def test_discussion_rechecks_after_the_isolated_answer(
         _pair(tmp_path, endpoint) as pair,
     ):
         question = "Why did the build fail?"
-        await pair.change("set", text=f"brainstorm only, no building: {_SENTINEL}")
+        note = f"brainstorm only, no building: {_SENTINEL}"
+        await pair.change("set", text=note)
         await pair.ask(question)
         classifier, wire = received
         _assert_question_only(classifier, question)
-        assert wire["messages"][-1]["content"] == question
-        assert _SENTINEL not in repr(wire)
+        assert json.loads(wire["messages"][-1]["content"]) == {"question": question, "note": note, "age_minutes": 0}
         assert ordinary.requests == []
-        if transition == "invite":
-            _assert_core_withheld_fixed_reply(pair)
-        else:
-            assert "Could you share" in str(pair.matrix.events[pair.matrix.sent[-1]])
+        assert "Could you share" in str(pair.matrix.events[pair.matrix.sent[-1]])
         assert _DISCUSSION_ANSWER not in repr(pair.matrix.events)
         assert "presentations" not in await pair.state()
 
@@ -1897,10 +1981,7 @@ async def test_consent_revoked_during_host_final_source_read(
         assert bool(state["audience"]) is observed
         assert "presentations" not in state
         assert len(ordinary.requests) == (0 if discuss else 1)
-        if discuss and observed:
-            _assert_core_withheld_fixed_reply(pair)
-        else:
-            assert ("Could you share" if discuss else _SAFE) in str(pair.matrix.events[pair.matrix.sent[-1]])
+        assert ("Could you share" if discuss else _SAFE) in str(pair.matrix.events[pair.matrix.sent[-1]])
 
 
 @pytest.mark.parametrize("parallel", ["Why did the build fail?", "What's my status?"])
@@ -1964,6 +2045,182 @@ async def test_noop_config_reload_keeps_private_presentation(
         after = await pair.state()
         assert after["presentations"] == [row]
         assert (await pair.presentation(after, **row))["text"] == _PRIVATE
+
+
+async def _publish_config(pair: _Pair, source: str) -> None:
+    orchestrator = pair.bot.orchestrator
+    paths = orchestrator.runtime_paths
+    paths.config_path.write_text(source)
+    plan = ConfigUpdatePlan(load_config_into_app(paths, pair.app).loaded_config())
+    orchestrator._publish_config(plan, None)
+    await orchestrator._emit_config_reloaded(plan, set())
+
+
+async def test_queued_observer_keeps_consent_after_pre_adoption_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued observer must neither apply its superseded catalog nor invalidate the restored presentation."""
+    _safe_model(monkeypatch)
+    received: list[dict[str, Any]] = []
+    async with _wire(received) as endpoint, _pair(tmp_path, endpoint) as pair:
+        await pair.change("set", text="Be concise")
+        await pair.ask("Why did the build fail?")
+        before = await pair.state()
+        [row] = before["presentations"]
+        lifecycle = _loaded("lifecycle.py")
+        live = lifecycle.runtime()
+        lock = live.lifecycle.process_state["maintenance_lock"]
+        orchestrator = pair.bot.orchestrator
+        original, paths = orchestrator.config, orchestrator.runtime_paths
+        source = paths.config_path.read_text()
+        changed = json.loads(source)
+        changed["models"]["default"]["id"] = "changed-model"
+        queued = asyncio.Event()
+        settled = lifecycle._settled
+
+        async def observe(work: Coroutine[object, object, None]) -> None:
+            queued.set()
+            await settled(work)
+
+        monkeypatch.setattr(lifecycle, "_settled", observe)
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group, lock:
+            group.create_task(_publish_config(pair, json.dumps(changed)))
+            await queued.wait()
+            assert (await pair.client.get(f"{_BASE}/state")).status_code == 503
+            paths.config_path.write_text(source)
+            load_config_into_app(paths, pair.app).loaded_config()
+            orchestrator._publish_config(ConfigUpdatePlan(original), None)
+        after = await pair.state()
+        assert after["revision"] == before["revision"]
+        assert after["audience"] == before["audience"]
+        assert after["presentations"] == [row]
+        assert (await pair.presentation(after, **row))["text"] == _PRIVATE
+
+
+def _watch_adoption(lifecycle: ModuleType, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    adopted = asyncio.Event()
+    adopt = lifecycle._adopt
+
+    def observe(previous: object, config: object) -> object:
+        current = adopt(previous, config)
+        if config is not None:
+            adopted.set()
+        return current
+
+    monkeypatch.setattr(lifecycle, "_adopt", observe)
+    return adopted
+
+
+async def _reload_without_observer(
+    pair: _Pair,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+    before: dict[str, Any],
+    row: dict[str, Any],
+) -> None:
+    lifecycle = _loaded("lifecycle.py")
+    live, orchestrator = lifecycle.runtime(), pair.bot.orchestrator
+    path, marker = live.root / "right-now.sqlite3", live.root / ".consent-pending"
+    original = orchestrator.runtime_paths.config_path.read_text()
+    changed = json.loads(original)
+    changed["models"]["default"]["id"] = "changed-model"
+    entered, release = asyncio.Event(), asyncio.Event()
+    retrying, repaired = asyncio.Event(), asyncio.Event()
+    adopted = _watch_adoption(lifecycle, monkeypatch)
+    sweep = lifecycle._sweep
+
+    async def pause_sweep(*args: object, **kwargs: object) -> None:
+        if kwargs.get("fresh") and not entered.is_set():
+            entered.set()
+            await release.wait()
+        elif ending == "retry" and marker.exists():
+            retrying.set()
+            await repaired.wait()
+        await sweep(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "_sweep", pause_sweep)
+    try:
+        await _publish_config(pair, json.dumps(changed))
+        async with asyncio.timeout(3):
+            await entered.wait()
+            assert not live.presentations.answers
+            assert (await pair.client.get(f"{_BASE}/state")).status_code == 503
+            assert await pair.presentation(before, **row) == {"text": None, "showReceipt": False}
+            if ending == "superseded":
+                await _publish_config(pair, original)
+                assert (await pair.client.get(f"{_BASE}/state")).status_code == 503
+            elif ending == "retry":
+                path.chmod(0o644)
+            release.set()
+            if ending == "retry":
+                await retrying.wait()
+                assert marker.is_file()
+                assert (await pair.client.get(f"{_BASE}/state")).status_code == 503
+                path.chmod(0o600)
+                repaired.set()
+            await adopted.wait()
+    finally:
+        release.set()
+        repaired.set()
+        path.chmod(0o600)
+    assert lifecycle.runtime().lifecycle is live.lifecycle
+    assert lifecycle.runtime().config is orchestrator.config
+    assert not marker.exists()
+
+    # Restore the original model before the other owner reads, so request-time pruning cannot hide a missed sweep.
+    adopted.clear()
+    await _publish_config(pair, original)
+    await asyncio.wait_for(adopted.wait(), 3)
+
+
+@pytest.mark.parametrize("ending", ["adopted", "superseded", "retry"])
+async def test_periodic_reconciles_model_only_reload_with_disabled_observer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """The reused lifespan prunes every owner before reopening access, even without an observer."""
+
+    def configure(data: dict[str, Any]) -> None:
+        data["plugins"][0]["hooks"] = {"reconcile_config": {"enabled": False}}
+        data["models"]["other"] = data["models"]["default"].copy()
+        data["plugins"][0]["settings"]["eligible"][1]["models"] = ["other"]
+        monkeypatch.setattr(_loaded("lifecycle.py"), "SWEEP_SECONDS", 0.05)
+
+    _safe_model(monkeypatch)
+    received: list[dict[str, Any]] = []
+    async with (
+        _wire(received) as endpoint,
+        _pair(tmp_path, endpoint, owners=(_OWNER, _OTHER), configure=configure) as pair,
+    ):
+        assert not pair.bot.orchestrator.hook_registry.has_hooks(EVENT_CONFIG_RELOADED)
+        other = client_session_store(pair.app).create(_OTHER)
+        headers = {"Authorization": f"Bearer {other.token}"}
+        other_view = (await pair.client.get(f"{_BASE}/state", headers=headers)).json()
+        [revoked] = [item["id"] for item in other_view["available"] if item["model"] == "default"]
+        response = await pair.client.post(
+            f"{_BASE}/change",
+            headers=headers,
+            json={"action": "configure", "revision": other_view["revision"], "audience": [revoked], "automatic": True},
+        )
+        assert response.status_code == 200
+        before = await pair.change("configure", audience=(await pair.state())["audience"], automatic=True)
+        [kept] = [item["id"] for item in before["available"] if item["model"] == "other"]
+        await pair.change("set", text="Be concise")
+        await pair.ask("Why did the build fail?")
+        before = await pair.state()
+        [old_row] = before["presentations"]
+        await _reload_without_observer(pair, monkeypatch, ending, before, old_row)
+        after = await pair.state()
+        assert after["audience"] == ([] if ending == "retry" else [kept])
+        assert after["automatic"] is (ending != "retry")
+        assert after["status"] == before["status"]
+        assert "presentations" not in after
+        result = await pair.client.get(f"{_BASE}/state", headers=headers)
+        assert result.status_code == 200
+        assert result.json()["audience"] == []
+        assert result.json()["automatic"] is False
 
 
 async def _interrupt_model_reload(
@@ -2250,6 +2507,39 @@ async def test_presentation_checks_client_revision_proof_and_original_source(
 
 def _receipt_row(view: dict[str, Any]) -> dict[str, Any]:
     return {key: val for key, val in view["receipt"].items() if key != "canUndo"} | {"senderId": _AGENT}
+
+
+async def test_owner_extend_keeps_the_original_verified_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Extend through the account API, then reverify the original terminal and current room for its card."""
+    _safe_model(monkeypatch)
+    async with _pair(tmp_path, "http://127.0.0.1:1/v1") as pair:
+        await pair.ask('Set my status to "Be concise"', new_thread=True)
+        before = await pair.state()
+        row = _receipt_row(before)
+        terminal = pair.matrix.sent[-1]
+        assert before["receipt"]["canUndo"]
+        shown = {"text": None, "showReceipt": True, "effectiveEventId": terminal}
+        denied = {"text": None, "showReceipt": False}
+        assert await pair.presentation(before, **row) == shown
+
+        updated = await pair.change("extend", byMs=3_600_000)
+        assert updated["status"] == {**before["status"], "expiresAt": before["status"]["expiresAt"] + 3_600_000}
+        assert updated["revision"] == before["revision"] + 1
+        assert not updated["canUndo"]
+        assert updated["receipt"] == {**before["receipt"], "canUndo": False}
+        assert await pair.presentation(before, **row) == denied
+        assert await pair.presentation(updated, **row) == shown
+        result = await pair.client.post(
+            f"{_BASE}/presentation",
+            json={**row, "revision": updated["revision"], "effectiveEventId": "$unverified"},
+        )
+        assert result.status_code == 200
+        assert result.json() == denied
+        pair.matrix.observe_member(_OTHER, "invite")
+        assert await pair.presentation(updated, **row) == denied
 
 
 @pytest.mark.parametrize("retire", [False, True])

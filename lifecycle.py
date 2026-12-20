@@ -41,6 +41,7 @@ class Runtime(NamedTuple):
 
 
 _runtime: Runtime | None = None
+_maintenance_lock: asyncio.Lock | None = None
 
 
 def runtime() -> Runtime | None:
@@ -100,47 +101,58 @@ def _adopt(live: Runtime, config: Config | None) -> Runtime:
 @hook(EVENT_CONFIG_RELOADED, scope="service")
 async def reconcile_config(ctx: object) -> None:
     """Fence account and authored work while Core's best-effort observer reconciles a reused lifespan."""
-    if not isinstance(ctx, ConfigReloadedContext) or not ctx.is_active() or (live := _runtime) is None:
-        return
-    if live.stop.is_set() or not live.lifecycle.is_current() or live.config is ctx.config:
-        return
-    paused = _adopt(live, None)
-    paused.presentations.clear()
-    state = paused.lifecycle.process_state
-    pending: dict[Path, Reset] = state[_PENDING]
-
-    async def reconcile() -> None:
-        async with state[_LOCK]:
-            fresh = paused.root not in pending
-            pending.setdefault(paused.root, "consent")
-            await _sweep(paused.root, lambda owner: _allowed(ctx, owner), pending=pending, fresh=fresh)
-            _adopt(paused, ctx.config)
-
-    await _settled(reconcile())
+    if isinstance(ctx, ConfigReloadedContext) and ctx.is_active() and (lock := _maintenance_lock) is not None:
+        await _settled(_maintain(lock))
 
 
-async def _periodic(live: Runtime, lock: asyncio.Lock, pending: dict[Path, Reset]) -> None:
-    root, stop, private = live.root, live.stop, live.presentations
+async def _maintain(lock: asyncio.Lock, *, tick: asyncio.Event | None = None) -> None:
+    async with lock:
+        live = _runtime
+        if (
+            live is None
+            or (tick is not None and live.stop is not tick)
+            or live.lifecycle.process_state[_LOCK] is not lock
+            or live.stop.is_set()
+            or not live.lifecycle.is_current()
+        ):
+            return
+        # A notification can be late or entirely absent. Only the serving config has authority here.
+        context = live.lifecycle.context()
+        config, root = context.config, live.root
+        pending: dict[Path, Reset] = live.lifecycle.process_state[_PENDING]
+        if live.config is config and root not in pending:
+            if tick is not None:
+                live.presentations.prune(now_ms())
+                await _sweep(root)
+            return
+
+        paused = _adopt(live, None)
+        paused.presentations.clear()
+        fresh = root not in pending
+        pending.setdefault(root, "consent")
+        await _sweep(root, partial(_allowed, context), pending=pending, fresh=fresh)
+        if (
+            _runtime is paused
+            and not paused.stop.is_set()
+            and paused.lifecycle.is_current()
+            and paused.lifecycle.context().config is config
+            and root not in pending
+        ):
+            _adopt(paused, config)
+
+
+async def _periodic(stop: asyncio.Event, lock: asyncio.Lock) -> None:
     while not stop.is_set():
         with suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), SWEEP_SECONDS)
-        async with lock:
-            if not stop.is_set():
-                private.prune(now_ms())
-                with suppress(RuntimeError):  # Already logged without exception details; retry on the next tick.
-                    current = _runtime
-                    if root in pending and current is not None and current.stop is stop:
-                        context = current.lifecycle.context()
-                        await _sweep(root, partial(_allowed, context), pending=pending)
-                        _adopt(current, context.config)
-                    else:
-                        await _sweep(root)
+        with suppress(RuntimeError):  # Already logged without exception details; retry on the next tick.
+            await _maintain(lock, tick=stop)
 
 
 @asynccontextmanager
 async def lifespan(lifecycle: PluginLifecycle) -> AsyncGenerator[None]:
     """Drain the prior expiry worker and catch up before this generation announces startup."""
-    global _runtime  # This module belongs to the active plugin generation.
+    global _maintenance_lock, _runtime  # These belong to the active plugin generation.
     state = lifecycle.process_state
     lock = state.setdefault(_LOCK, asyncio.Lock())
     pending: dict[Path, Reset] = state.setdefault(_PENDING, {})
@@ -155,13 +167,15 @@ async def lifespan(lifecycle: PluginLifecycle) -> AsyncGenerator[None]:
             await _sweep(root, partial(_allowed, context), pending=pending)
         # A replacement must not start another proof while the previous generation's reader drains.
         private = Presentations(state.setdefault(_RECEIPT_READS, {}))
-        live = _runtime = Runtime(lifecycle, private, stop, context.config, root)
-        task = asyncio.create_task(_periodic(live, lock, pending), name="right-now-expiry")
+        _runtime = Runtime(lifecycle, private, stop, context.config, root)
+        _maintenance_lock = lock
+        task = asyncio.create_task(_periodic(stop, lock), name="right-now-expiry")
         try:
             yield
         finally:
             if _runtime is not None and _runtime.lifecycle is lifecycle:
                 _runtime = None
+                _maintenance_lock = None
             private.clear()
             stop.set()
             disabled = lifecycle.stop_reason == "disabled"
