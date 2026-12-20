@@ -1,0 +1,60 @@
+name: Plugin compatibility
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-compatibility-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          path: plugin
+          persist-credentials: false
+
+      - name: Check out compatible MindRoom source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: mindroom-ai/mindroom
+          ref: 82b6880a9b6b9c072f3d1ec407aa950b2be89c81
+          path: mindroom
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: mindroom/uv.lock
+
+      - name: Install locked MindRoom test environment
+        run: uv sync --project mindroom --locked --group dev --python 3.13
+
+      - name: Strictly validate plugin
+        run: mindroom/.venv/bin/mindroom plugins check --strict plugin
+
+      - name: Lint and type-check
+        working-directory: plugin
+        run: |
+          ../mindroom/.venv/bin/ruff check --config ../mindroom/pyproject.toml .
+          ../mindroom/.venv/bin/ruff format --check --config ../mindroom/pyproject.toml .
+          # Resolve package-relative imports from the parent of the plugin root.
+          ../mindroom/.venv/bin/ty check --extra-search-path .. --python ../mindroom/.venv/bin/python --python-version 3.13 --error-on-warning ./*.py
+
+      - name: Run plugin tests
+        working-directory: plugin
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: ../mindroom/.venv/bin/pytest -p no:tach -q --timeout=60 tests
